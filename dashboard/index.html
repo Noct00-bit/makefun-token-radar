@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar — pre-token protocols ranked by implied launch value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="mark" aria-hidden="true"><span class="ring r1"></span><span class="ring r2"></span><span class="sweep"></span><span class="blip b1"></span><span class="blip b2"></span><span class="blip b3"></span></div>
+    <div>
+      <h1>Token Launch Radar</h1>
+      <p class="tagline">Protocols that record no token yet, ranked by what a launch would be worth if today's record held — with a farm plan for each.</p>
+    </div>
+  </div>
+  <div class="snap" id="snapMeta"></div>
+</header>
+
+<section class="funnel" id="funnel" aria-label="How the board was built"></section>
+
+<section class="spotlight" aria-label="Top three signals">
+  <h2>Strongest signals</h2>
+  <div class="cards" id="spotCards"></div>
+  <div class="chartPanel">
+    <h3>Top 10 by implied value</h3>
+    <div id="topChart"></div>
+  </div>
+</section>
+
+<main class="layout">
+  <section class="boardWrap" aria-label="Ranked board">
+    <div class="controls" role="search">
+      <label class="ctl grow">Search
+        <input id="q" type="search" placeholder="Protocol, slug or category">
+      </label>
+      <label class="ctl">Category
+        <select id="fCategory"><option value="">All categories</option></select>
+      </label>
+      <label class="ctl">Chain
+        <select id="fChain"><option value="">All chains</option></select>
+      </label>
+      <label class="ctl">Momentum
+        <select id="fMomentum">
+          <option value="">Any 7d move</option>
+          <option value="up">Rising (7d &ge; +5%)</option>
+          <option value="flat">Steady (-5% to +5%)</option>
+          <option value="down">Cooling (7d &le; -5%)</option>
+        </select>
+      </label>
+      <label class="ctl">Scope
+        <select id="fScope">
+          <option value="">Watchlist + early</option>
+          <option value="watchlist">Watchlist only</option>
+          <option value="early">Early only (below $50M)</option>
+        </select>
+      </label>
+      <button id="resetFilters" type="button">Reset</button>
+    </div>
+    <p class="count" id="rowCount" aria-live="polite"></p>
+    <div class="tableScroll">
+      <table id="board">
+        <thead>
+          <tr>
+            <th data-sort="rank" class="num sortable">#</th>
+            <th data-sort="name" class="sortable">Protocol</th>
+            <th data-sort="category" class="sortable">Category</th>
+            <th data-sort="tvl_usd" class="num sortable">TVL</th>
+            <th data-sort="change_7d" class="num sortable">7d</th>
+            <th data-sort="age_days" class="num sortable">Tokenless</th>
+            <th data-sort="implied_value_usd" class="num sortable">Implied value</th>
+            <th>Signal</th>
+          </tr>
+        </thead>
+        <tbody id="boardBody"></tbody>
+      </table>
+    </div>
+    <p class="hint">Click a column to sort. Click a row for the value breakdown and its farm plan.</p>
+  </section>
+
+  <aside class="detail" id="detail" aria-label="Protocol detail"></aside>
+</main>
+
+<section class="model" aria-label="Value model">
+  <h2>The value model — every number on this page can be recomputed</h2>
+  <p class="formula">implied value = TVL &times; category multiple &times; momentum &times; tokenless age &times; chain breadth</p>
+  <div class="modelGrid">
+    <div>
+      <h3>Category multiple, measured not guessed</h3>
+      <p>For each category, the median market-cap/TVL ratio of protocols in this same snapshot whose token already trades, shrunk in log space toward the market-wide median (pseudo-count 6) and clamped to 0.04–1.00. A category with one noisy live protocol stays near the market ratio instead of inheriting its outlier.</p>
+      <div id="calTable"></div>
+    </div>
+    <div>
+      <h3>Momentum, age, chains</h3>
+      <ul>
+        <li><strong>Momentum</strong> = 1 + 0.35&middot;tanh(7d change / 25). A +25% week lifts value by about 27%; a wild +4,000% week saturates at +35% instead of swamping TVL. Missing data counts as neutral.</li>
+        <li><strong>Tokenless age</strong> = 0.75 + 0.45&middot;(1 &minus; e<sup>&minus;age/540d</sup>). A protocol that has run for years with no token recorded is a stronger launch candidate than one listed last month; the factor saturates near 1.20.</li>
+        <li><strong>Chain breadth</strong> = 1 + 0.04&middot;ln(chains), capped at 1.12. Operating on many chains widens the future token's user base, but only slightly.</li>
+      </ul>
+      <h3>What the model does not claim</h3>
+      <p>An implied value is this board's claim about what a token would be worth if the protocol's record stayed as it is. It does not predict whether or when a token is issued. "Records no token" is DefiLlama's record, not proof that no token exists.</p>
+    </div>
+  </div>
+</section>
+
+<section class="live" aria-label="Protocols whose token already trades">
+  <h2>Already trading — set aside, never ranked</h2>
+  <p>These protocols record a token, so the market already prices them. They are the calibration set for the category multiples above, shown here so the separation is auditable.</p>
+  <div id="liveTable"></div>
+</section>
+
+<section class="held" aria-label="Held out of the ranking">
+  <h2>Held out of the ranking</h2>
+  <p>Above the $50M floor, records no token on the snapshot's fields, but absent from the house watchlist. The house screen used a parent-protocol record this snapshot does not carry, so ranking them would rest on incomplete evidence. They are listed, not hidden.</p>
+  <div id="heldTable"></div>
+</section>
+
+<footer>
+  <p id="footMeta"></p>
+  <p>Farm plans are generated from each protocol's own category, chains, TVL, age and momentum. They are a starting plan, not financial advice: size positions you can afford to lose, and only ever claim from a protocol's own published page.</p>
+</footer>
+
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
