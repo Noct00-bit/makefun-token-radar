@@ -1,10 +1,16 @@
-// Token Launch Radar — value model and board builder.
+// Token Launch Radar — value model, launch-odds model and board builder.
 //
 // The snapshot is the only input: 758 protocols with TVL, 7-day TVL change,
-// listing date, category and chains. The model turns those figures into an
-// implied launch value for every protocol that records no token:
+// listing date, category and chains. Two measured models turn those figures
+// into an expected launch value for every protocol that records no token:
 //
-//   implied = TVL x categoryMultiple x momentum x tokenlessAge x chainBreadth
+//   gross implied = TVL x categoryMultiple x momentum x tokenlessAge x chainBreadth
+//   expected value = launchOdds x gross implied        (the board ranks by this)
+//
+// This is a two-part model, not double counting: launchOdds estimates the
+// probability that a protocol with this record launches a token, while the
+// category multiple estimates what the token is worth conditional on launch
+// (it is measured only from protocols whose token already trades).
 //
 // categoryMultiple is measured from the snapshot itself: for each category,
 // the median market-cap/TVL ratio of protocols whose token already trades,
@@ -16,8 +22,27 @@
 //   tokenlessAge = 0.75 + 0.45 * (1 - exp(-ageDays/540)) (0.75 young -> 1.20 old)
 //   chainBreadth = min(1.12, 1 + 0.04 * ln(chainCount))
 //
-// No protocol name is special-cased. The same function scores every row, and
-// dashboard/app.js carries the identical formula so the page recomputes and
+// launchOdds is a logistic regression trained on the snapshot's own labels
+// (416 protocols record a token, 342 record none) over six features that
+// exist for every protocol: log10 TVL, tanh(7d change / 25), log1p(tokenless
+// age) with missing ages set to the snapshot median plus a missing flag,
+// log chain count, and the category's shrunk token rate. It is validated
+// with deterministic 5-fold cross-validation (fold = slug hash) and Platt
+// recalibration on the pooled held-out predictions; the held-out AUC and
+// calibration quintiles ship in the data so the claim can be checked. The
+// odds are a cross-sectional propensity among snapshot peers, not a forecast
+// of a launch date: the snapshot records no launch dates to validate against.
+//
+// Each row also carries farm economics: the plan's gas and slippage cost,
+// hands-on hours, and an expected reward under stated assumptions (airdrop
+// pool 5% of expected value; competing farm capital $250k plus 1% of TVL;
+// the plan's share is its deployed capital over that pool). Net dollars per
+// hour = (expected reward - cost) / hours, with the 2.5% and 10% pool
+// sensitivities beside it. Verdicts: Farm at $10/h or more, Farm small at
+// $2-10/h, Watch below $2/h.
+//
+// No protocol name is special-cased. The same functions score every row, and
+// dashboard/app.js carries the identical formulas so the page recomputes and
 // displays the breakdown behind every number it shows.
 
 export interface SnapshotProtocol {
@@ -41,7 +66,25 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'radar-calibrated-1';
+export const MODEL_VERSION = 'radar-ev-2';
+export const ODDS_FEATURES = [
+  'log10 TVL',
+  'tanh(7d change / 25)',
+  'log1p(tokenless age days)',
+  'age missing flag',
+  'log(chain count)',
+  'category token rate (shrunk)',
+] as const;
+export const ODDS_RATE_PSEUDO_COUNT = 8;
+export const ODDS_ITERATIONS = 400;
+export const ODDS_LEARNING_RATE = 0.5;
+export const ODDS_L2 = 0.001;
+export const AIRDROP_SHARE = 0.05;
+export const FARM_CAPITAL_BASE = 250_000;
+export const FARM_CAPITAL_TVL_SHARE = 0.01;
+export const SLIPPAGE_RATE = 0.01;
+export const VERDICT_FARM_MIN = 10;
+export const VERDICT_SMALL_MIN = 2;
 export const SHRINK_PSEUDO_COUNT = 6;
 export const MULTIPLE_MIN = 0.04;
 export const MULTIPLE_MAX = 1.0;
@@ -154,6 +197,243 @@ export function categoryMultiple(cal: Calibration, category: string | null): Cat
   };
 }
 
+export interface OddsModel {
+  weights: number[];
+  bias: number;
+  feature_mean: number[];
+  feature_sd: number[];
+  platt_a: number;
+  platt_b: number;
+  median_age_days: number;
+  global_token_rate: number;
+  category_rates: Record<string, number>;
+  held_out_auc: number;
+  train_count: number;
+  positive_count: number;
+  calibration_quintiles: { predicted: number; observed: number; count: number }[];
+}
+
+function slugFold(slug: string): number {
+  let h = 0;
+  for (let i = 0; i < slug.length; i++) h = (h * 31 + slug.charCodeAt(i)) % 1_000_003;
+  return h % 5;
+}
+
+function medianAgeOf(protocols: SnapshotProtocol[], asOf: string): number {
+  const ages = protocols.map((p) => ageDays(asOf, p.listed_at)).filter((a): a is number => a !== null);
+  return ages.length ? median(ages) : UNKNOWN_AGE_DAYS;
+}
+
+function categoryRates(protocols: SnapshotProtocol[]): { global: number; byCategory: Map<string, number> } {
+  const global = protocols.filter((p) => !recordsNoToken(p)).length / Math.max(1, protocols.length);
+  const counts = new Map<string, { n: number; k: number }>();
+  for (const p of protocols) {
+    const key = p.category ?? 'Uncategorized';
+    const c = counts.get(key) ?? { n: 0, k: 0 };
+    c.n++;
+    if (!recordsNoToken(p)) c.k++;
+    counts.set(key, c);
+  }
+  const byCategory = new Map<string, number>();
+  for (const [key, c] of counts)
+    byCategory.set(key, (c.k + ODDS_RATE_PSEUDO_COUNT * global) / (c.n + ODDS_RATE_PSEUDO_COUNT));
+  return { global, byCategory };
+}
+
+function oddsFeatures(p: SnapshotProtocol, asOf: string, medianAge: number, rates: Map<string, number>, globalRate: number): number[] {
+  const age = ageDays(asOf, p.listed_at);
+  return [
+    Math.log10(Math.max(1, p.tvl_usd)),
+    Math.tanh((p.change_7d ?? 0) / MOMENTUM_SCALE),
+    Math.log1p(age ?? medianAge),
+    age === null ? 1 : 0,
+    Math.log(Math.max(1, p.chains.length)),
+    rates.get(p.category ?? 'Uncategorized') ?? globalRate,
+  ];
+}
+
+const sigmoid = (x: number): number => 1 / (1 + Math.exp(-x));
+
+function trainLogistic(X: number[][], y: number[]): { weights: number[]; bias: number; mean: number[]; sd: number[] } {
+  const m = X[0]!.length;
+  const mean = Array.from({ length: m }, (_, j) => X.reduce((s, x) => s + x[j]!, 0) / X.length);
+  const sd = Array.from({ length: m }, (_, j) => {
+    const v = Math.sqrt(X.reduce((s, x) => s + (x[j]! - mean[j]!) ** 2, 0) / X.length);
+    return v > 0 ? v : 1;
+  });
+  const Z = X.map((x) => x.map((v, j) => (v - mean[j]!) / sd[j]!));
+  const w = new Array(m).fill(0);
+  let b = 0;
+  for (let iter = 0; iter < ODDS_ITERATIONS; iter++) {
+    const gw = new Array(m).fill(0);
+    let gb = 0;
+    for (let i = 0; i < Z.length; i++) {
+      const s = b + Z[i]!.reduce((acc, z, j) => acc + w[j]! * z, 0);
+      const e = sigmoid(s) - y[i]!;
+      for (let j = 0; j < m; j++) gw[j] += e * Z[i]![j]!;
+      gb += e;
+    }
+    for (let j = 0; j < m; j++) w[j] -= ODDS_LEARNING_RATE * (gw[j]! / Z.length + ODDS_L2 * w[j]!);
+    b -= ODDS_LEARNING_RATE * (gb / Z.length);
+  }
+  return { weights: w, bias: b, mean, sd };
+}
+
+function logisticPredict(model: { weights: number[]; bias: number; mean: number[]; sd: number[] }, x: number[]): number {
+  return sigmoid(model.bias + model.weights.reduce((s, w, j) => s + (w * (x[j]! - model.mean[j]!)) / model.sd[j]!, 0));
+}
+
+function aucOf(pairs: { score: number; label: number }[]): number {
+  const pos = pairs.filter((p) => p.label === 1).map((p) => p.score);
+  const neg = pairs.filter((p) => p.label === 0).map((p) => p.score).sort((a, b) => a - b);
+  if (!pos.length || !neg.length) return 0.5;
+  let wins = 0;
+  for (const x of pos) {
+    let lo = 0;
+    let hi = 0;
+    for (const n of neg) {
+      if (n < x) lo++;
+      else if (n === x) hi++;
+    }
+    wins += lo + 0.5 * hi;
+  }
+  return wins / (pos.length * neg.length);
+}
+
+/**
+ * Train the launch-odds model on the snapshot's own labels with 5-fold
+ * cross-validation and Platt recalibration. Deterministic: fixed folds,
+ * fixed iterations, no randomness.
+ */
+export function trainOdds(snapshot: Snapshot): OddsModel {
+  const all = snapshot.protocols;
+  const label = (p: SnapshotProtocol): number => (recordsNoToken(p) ? 0 : 1);
+  const heldOut: { score: number; label: number }[] = [];
+  for (let fold = 0; fold < 5; fold++) {
+    const train = all.filter((p) => slugFold(p.slug) !== fold);
+    const test = all.filter((p) => slugFold(p.slug) === fold);
+    const medAge = medianAgeOf(train, snapshot.as_of);
+    const rates = categoryRates(train);
+    const model = trainLogistic(
+      train.map((p) => oddsFeatures(p, snapshot.as_of, medAge, rates.byCategory, rates.global)),
+      train.map(label),
+    );
+    for (const p of test)
+      heldOut.push({
+        score: logisticPredict(model, oddsFeatures(p, snapshot.as_of, medAge, rates.byCategory, rates.global)),
+        label: label(p),
+      });
+  }
+  const auc = aucOf(heldOut);
+  // Platt recalibration on the pooled held-out predictions: p' = sigmoid(a*logit(p)+b).
+  const logits = heldOut.map((h) => {
+    const c = Math.min(0.999, Math.max(0.001, h.score));
+    return Math.log(c / (1 - c));
+  });
+  const platt = trainLogistic(
+    logits.map((l) => [l]),
+    heldOut.map((h) => h.label),
+  );
+  const plattA = platt.weights[0]! / platt.sd[0]!;
+  const plattB = platt.bias - (platt.weights[0]! * platt.mean[0]!) / platt.sd[0]!;
+  const recalibrated = heldOut.map((h) => {
+    const c = Math.min(0.999, Math.max(0.001, h.score));
+    return { score: sigmoid(plattA * Math.log(c / (1 - c)) + plattB), label: h.label };
+  });
+  const sorted = [...recalibrated].sort((a, b) => a.score - b.score);
+  const quintiles = Array.from({ length: 5 }, (_, q) => {
+    const chunk = sorted.slice(Math.floor((q * sorted.length) / 5), Math.floor(((q + 1) * sorted.length) / 5));
+    return {
+      predicted: round4(chunk.reduce((s, c) => s + c.score, 0) / chunk.length),
+      observed: round4(chunk.reduce((s, c) => s + c.label, 0) / chunk.length),
+      count: chunk.length,
+    };
+  });
+  const medAge = medianAgeOf(all, snapshot.as_of);
+  const rates = categoryRates(all);
+  const final = trainLogistic(
+    all.map((p) => oddsFeatures(p, snapshot.as_of, medAge, rates.byCategory, rates.global)),
+    all.map(label),
+  );
+  const categoryRatesOut: Record<string, number> = {};
+  for (const [k, v] of [...rates.byCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) categoryRatesOut[k] = round4(v);
+  return {
+    weights: final.weights.map(round4),
+    bias: round4(final.bias),
+    feature_mean: final.mean.map(round4),
+    feature_sd: final.sd.map(round4),
+    platt_a: round4(plattA),
+    platt_b: round4(plattB),
+    median_age_days: medAge,
+    global_token_rate: round4(rates.global),
+    category_rates: categoryRatesOut,
+    held_out_auc: round4(auc),
+    train_count: all.length,
+    positive_count: all.filter((p) => label(p) === 1).length,
+    calibration_quintiles: quintiles,
+  };
+}
+
+/** Launch odds for one protocol under a trained model (Platt-recalibrated). */
+export function launchOdds(p: SnapshotProtocol, asOf: string, odds: OddsModel): number {
+  const rates = new Map(Object.entries(odds.category_rates));
+  const x = oddsFeatures(p, asOf, odds.median_age_days, rates, odds.global_token_rate);
+  const raw = logisticPredict(
+    { weights: odds.weights, bias: odds.bias, mean: odds.feature_mean, sd: odds.feature_sd },
+    x,
+  );
+  const c = Math.min(0.999, Math.max(0.001, raw));
+  return round4(sigmoid(odds.platt_a * Math.log(c / (1 - c)) + odds.platt_b));
+}
+
+export interface FarmEconomics {
+  capital_usd: number;
+  deployed_usd: number;
+  hold_days: number;
+  weeks: number;
+  cost_usd: number;
+  hours: number;
+  farm_capital_assumed_usd: number;
+  user_share: number;
+  expected_reward_usd: number;
+  net_per_hour_usd: number;
+  net_per_hour_low_usd: number;
+  net_per_hour_high_usd: number;
+  verdict: 'Farm' | 'Farm small' | 'Watch';
+}
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+export function farmEconomics(p: SnapshotProtocol, age: number | null, expectedValueUsd: number): FarmEconomics {
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const weeks = Math.ceil(hold / 7);
+  const multichain = p.chains.length >= 3;
+  const deployed = capital * (multichain ? 1.5 : 1);
+  const gas = 3 + (capital >= 150 ? 8 : 4) + 2 * weeks + (multichain ? 4 : 0);
+  const cost = round2(gas + SLIPPAGE_RATE * deployed);
+  const hours = round2((10 + 15 + 10 * weeks + (multichain ? 15 : 0) + 10) / 60);
+  const farmCapital = Math.round(FARM_CAPITAL_BASE + FARM_CAPITAL_TVL_SHARE * p.tvl_usd);
+  const userShare = deployed / (deployed + farmCapital);
+  const netAt = (share: number): number => round2((expectedValueUsd * share * userShare - cost) / hours);
+  const net = netAt(AIRDROP_SHARE);
+  return {
+    capital_usd: capital,
+    deployed_usd: deployed,
+    hold_days: hold,
+    weeks,
+    cost_usd: cost,
+    hours,
+    farm_capital_assumed_usd: farmCapital,
+    user_share: Math.round(userShare * 1e6) / 1e6,
+    expected_reward_usd: round2(expectedValueUsd * AIRDROP_SHARE * userShare),
+    net_per_hour_usd: net,
+    net_per_hour_low_usd: netAt(AIRDROP_SHARE / 2),
+    net_per_hour_high_usd: netAt(AIRDROP_SHARE * 2),
+    verdict: net >= VERDICT_FARM_MIN ? 'Farm' : net >= VERDICT_SMALL_MIN ? 'Farm small' : 'Watch',
+  };
+}
+
 export interface ValueBreakdown {
   category_multiple: number;
   category_live_count: number;
@@ -185,10 +465,12 @@ export function valueBreakdown(p: SnapshotProtocol, asOf: string, cal: Calibrati
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
-export function signalTags(p: SnapshotProtocol, age: number | null, onWatchlist: boolean): string[] {
+export function signalTags(p: SnapshotProtocol, age: number | null, onWatchlist: boolean, odds: number): string[] {
   const tags: string[] = [];
   if (onWatchlist) tags.push('Watchlist');
   else tags.push('Early');
+  if (odds >= 0.6) tags.push('High odds');
+  else if (odds < 0.2) tags.push('Long shot');
   if (p.change_7d !== null && p.change_7d >= 10) tags.push('Momentum+');
   if (p.change_7d !== null && p.change_7d <= -10) tags.push('Cooling');
   if (age !== null && age >= 730) tags.push('Overdue');
@@ -249,27 +531,31 @@ function weeklyAction(p: SnapshotProtocol): string {
   return 'Once a week, repeat the core action at small size: a deposit, a swap or a vote, so activity spans more than one snapshot';
 }
 
+const fmtMoney = (n: number): string =>
+  n >= 1000 ? `$${Math.round(n).toLocaleString('en-US')}` : `$${n.toFixed(n % 1 === 0 ? 0 : 2)}`;
+
 /**
- * Six concrete farm steps per protocol, derived from its own category,
- * chains, TVL, age and 7-day momentum. Every step states its cost and time.
+ * Concrete farm steps per protocol, derived from its own category, chains,
+ * TVL, age, 7-day momentum and farm economics. Every step states its cost
+ * and time, and the verdict step shows the arithmetic behind the verdict.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
-  const capital = capitalFor(p);
-  const hold = holdDaysFor(age);
+export function farmSteps(p: SnapshotProtocol, age: number | null, econ: FarmEconomics, odds: number): string[] {
+  const capital = econ.capital_usd;
+  const hold = econ.hold_days;
   const chain = p.chains[0] ?? 'its main chain';
   const gas = capital >= 150 ? 8 : 4;
   const steps: string[] = [
-    `Create a fresh farm wallet, fund it with $${capital + 20} on ${chain}, and keep the seed phrase offline; never farm from a wallet that holds savings. Cost: $${capital + 20} funded, under $3 of gas. Time: 10 minutes.`,
+    `Create a fresh farm wallet used only for ${p.name}, fund it with $${capital + 20} on ${chain}, and keep the seed phrase offline; never farm from a wallet that holds savings, and never reuse this wallet for another protocol's points. Cost: $${capital + 20} funded, under $3 of gas. Time: 10 minutes.`,
     `${mainAction(p, capital)}. Cost: $${capital} of capital plus about $${gas} of gas. Time: 15 minutes to set up.`,
-    `${weeklyAction(p)}. Cost: about $2 of gas per weekly action. Time: 10 minutes a week.`,
+    `${weeklyAction(p)} — ${econ.weeks} weekly actions across the ${hold}-day hold, on different weekdays so the pattern reads as a person, not a script. Cost: about $2 of gas per weekly action, $${2 * econ.weeks} in total. Time: 10 minutes a week.`,
   ];
   if (p.chains.length >= 3) {
     steps.push(
-      `After two weeks, repeat the main action at half size ($${Math.round(capital / 2)}) on ${p.chains[1]}, so the wallet shows activity on two of ${p.name}'s ${p.chains.length} chains. Cost: $${Math.round(capital / 2)} of capital plus about $4 of gas. Time: 15 minutes.`,
+      `After two weeks, repeat the main action at half size ($${Math.round(capital / 2)}) on ${p.chains[1]}, so the wallet shows activity on two of ${p.name}'s ${p.chains.length} chains; bridge only through the protocol's own route. Cost: $${Math.round(capital / 2)} of capital plus about $4 of gas. Time: 15 minutes.`,
     );
   }
   steps.push(
-    `Hold every position for at least ${hold} days before withdrawing, so the activity is present in more than one snapshot a points program might take. Cost: the $${capital} stays deployed and earns whatever the position itself pays. Time: ${hold} days.`,
+    `Hold every position for at least ${hold} days before withdrawing, so the activity is present in more than one snapshot a points program might take; if a points page exists, check the wallet is credited after the first week and fix the action if it is not. Cost: the $${econ.deployed_usd} stays deployed and earns whatever the position itself pays. Time: ${hold} days, plus a 5-minute credit check.`,
   );
   if (p.change_7d !== null && p.change_7d <= -10) {
     steps.push(
@@ -280,6 +566,10 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
       `Momentum check: ${p.name}'s TVL rose ${p.change_7d.toFixed(1)}% in 7 days, so set the position now rather than waiting, but do not chase size beyond the $${capital} plan. Cost: no extra cost beyond the planned deposit. Time: 5 minutes.`,
     );
   }
+  const verdictWord = econ.verdict === 'Farm' ? 'FARM' : econ.verdict === 'Farm small' ? 'FARM SMALL' : 'WATCH ONLY';
+  steps.push(
+    `Verdict from the numbers: launch odds ${Math.round(odds * 100)}% give this plan an expected reward of about ${fmtMoney(econ.expected_reward_usd)} against ${fmtMoney(econ.cost_usd)} of gas and slippage over ${econ.hours} hours of work — about $${econ.net_per_hour_usd.toFixed(2)} per hour, rating it ${verdictWord}. Assumes an airdrop pool of 5% of expected value and competing farm capital of ${fmtMoney(econ.farm_capital_assumed_usd)}; at a 2.5% pool $${econ.net_per_hour_low_usd.toFixed(2)}/h, at 10% $${econ.net_per_hour_high_usd.toFixed(2)}/h. Cost: the ${fmtMoney(econ.cost_usd)} already counted. Time: none beyond the steps above.`,
+  );
   steps.push(
     `Log the wallet, dates, amounts and transaction hashes, and check only ${p.name}'s own published rewards or points page for a claim; never pay a fee or sign an approval to claim. Cost: nothing, and a real claim never asks for payment. Time: 10 minutes at the end of the hold.`,
   );
@@ -298,8 +588,12 @@ export interface BoardRow {
   token_status: 'records-no-token';
   on_watchlist: boolean;
   age_days: number | null;
+  /** Expected value: launch odds x gross implied. The board ranks by this. */
   implied_value_usd: number;
+  gross_implied_value_usd: number;
+  launch_odds: number;
   breakdown: ValueBreakdown;
+  farm: FarmEconomics;
   tags: string[];
   farm_steps: string[];
 }
@@ -344,6 +638,7 @@ export interface RadarData {
     live_count: number;
     categories: CategoryMultiple[];
   };
+  odds_model: OddsModel & { features: string[] };
   rows: BoardRow[];
   live: LiveRow[];
   held_out: HeldOutRow[];
@@ -351,6 +646,7 @@ export interface RadarData {
 
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const cal = calibrate(snapshot);
+  const odds = trainOdds(snapshot);
   const watchlistSet = new Set(snapshot.watchlist);
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
 
@@ -377,8 +673,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       reason: 'Above the $50M floor but not on the house watchlist; the house screen used a parent record this snapshot does not carry, so it is held out of the ranking.',
     }));
 
-  const scored = [...chosen.values()].map((p) => ({ p, bd: valueBreakdown(p, snapshot.as_of, cal) }));
-  scored.sort((a, b) => b.bd.implied_value_usd - a.bd.implied_value_usd || (a.p.slug < b.p.slug ? -1 : 1));
+  const scored = [...chosen.values()].map((p) => {
+    const bd = valueBreakdown(p, snapshot.as_of, cal);
+    const o = launchOdds(p, snapshot.as_of, odds);
+    const ev = Math.max(1, Math.round(bd.implied_value_usd * o));
+    return { p, bd, odds: o, ev, farm: farmEconomics(p, bd.age_days, ev) };
+  });
+  scored.sort((a, b) => b.ev - a.ev || (a.p.slug < b.p.slug ? -1 : 1));
   const board: BoardRow[] = scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
@@ -391,10 +692,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     token_status: 'records-no-token',
     on_watchlist: watchlistSet.has(s.p.slug),
     age_days: s.bd.age_days,
-    implied_value_usd: s.bd.implied_value_usd,
+    implied_value_usd: s.ev,
+    gross_implied_value_usd: s.bd.implied_value_usd,
+    launch_odds: s.odds,
     breakdown: s.bd,
-    tags: signalTags(s.p, s.bd.age_days, watchlistSet.has(s.p.slug)),
-    farm_steps: farmSteps(s.p, s.bd.age_days),
+    farm: s.farm,
+    tags: signalTags(s.p, s.bd.age_days, watchlistSet.has(s.p.slug), s.odds),
+    farm_steps: farmSteps(s.p, s.bd.age_days, s.farm, s.odds),
   }));
 
   const live: LiveRow[] = snapshot.protocols
@@ -435,6 +739,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       live_count: cal.live_count,
       categories: [...cal.by_category.values()].sort((a, b) => b.live_count - a.live_count || (a.category < b.category ? -1 : 1)),
     },
+    odds_model: { ...odds, features: [...ODDS_FEATURES] },
     rows: board,
     live,
     held_out: heldOut,

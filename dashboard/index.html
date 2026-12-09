@@ -12,7 +12,7 @@
     <div class="mark" aria-hidden="true"><span class="ring r1"></span><span class="ring r2"></span><span class="sweep"></span><span class="blip b1"></span><span class="blip b2"></span><span class="blip b3"></span></div>
     <div>
       <h1>Token Launch Radar</h1>
-      <p class="tagline">Protocols that record no token yet, ranked by what a launch would be worth if today's record held — with a farm plan for each.</p>
+      <p class="tagline">Protocols that record no token yet, ranked by expected launch value: measured launch odds &times; what a token would be worth if today's record held — each with a costed farm plan and a dollars-per-hour verdict.</p>
     </div>
   </div>
   <div class="snap" id="snapMeta"></div>
@@ -24,7 +24,7 @@
   <h2>Strongest signals</h2>
   <div class="cards" id="spotCards"></div>
   <div class="chartPanel">
-    <h3>Top 10 by implied value</h3>
+    <h3>Top 10 by expected value (odds &times; gross implied)</h3>
     <div id="topChart"></div>
   </div>
 </section>
@@ -56,6 +56,14 @@
           <option value="early">Early only (below $50M)</option>
         </select>
       </label>
+      <label class="ctl">Verdict
+        <select id="fVerdict">
+          <option value="">Any verdict</option>
+          <option value="Farm">Farm (&ge; $10/h)</option>
+          <option value="Farm small">Farm small ($2–10/h)</option>
+          <option value="Watch">Watch (&lt; $2/h)</option>
+        </select>
+      </label>
       <button id="resetFilters" type="button">Reset</button>
     </div>
     <p class="count" id="rowCount" aria-live="polite"></p>
@@ -69,7 +77,9 @@
             <th data-sort="tvl_usd" class="num sortable">TVL</th>
             <th data-sort="change_7d" class="num sortable">7d</th>
             <th data-sort="age_days" class="num sortable">Tokenless</th>
-            <th data-sort="implied_value_usd" class="num sortable">Implied value</th>
+            <th data-sort="launch_odds" class="num sortable">Launch odds</th>
+            <th data-sort="implied_value_usd" class="num sortable">Expected value</th>
+            <th data-sort="net_per_hour" class="num sortable">Net $/h</th>
             <th>Signal</th>
           </tr>
         </thead>
@@ -82,24 +92,32 @@
   <aside class="detail" id="detail" aria-label="Protocol detail"></aside>
 </main>
 
-<section class="model" aria-label="Value model">
-  <h2>The value model — every number on this page can be recomputed</h2>
-  <p class="formula">implied value = TVL &times; category multiple &times; momentum &times; tokenless age &times; chain breadth</p>
+<section class="model" aria-label="Value and odds models">
+  <h2>Two measured models — every number on this page can be recomputed</h2>
+  <p class="formula">expected value = launch odds &times; (TVL &times; category multiple &times; momentum &times; tokenless age &times; chain breadth)</p>
+  <p>A two-part model, not double counting: the odds estimate <em>whether</em> a protocol with this record launches; the multiple estimates what the token is worth <em>given</em> a launch, and is measured only from protocols whose token already trades.</p>
   <div class="modelGrid">
+    <div>
+      <h3>Launch odds, trained on the snapshot's own labels</h3>
+      <p id="oddsSummary"></p>
+      <div id="oddsTable"></div>
+      <div id="quintileTable"></div>
+      <p>Validation is deterministic 5-fold cross-validation (fold by slug hash) with Platt recalibration on the pooled held-out predictions. The odds are a cross-sectional propensity among snapshot peers — the snapshot records no launch dates, so no honest time-based validation exists, and the odds do not forecast a launch date.</p>
+    </div>
     <div>
       <h3>Category multiple, measured not guessed</h3>
       <p>For each category, the median market-cap/TVL ratio of protocols in this same snapshot whose token already trades, shrunk in log space toward the market-wide median (pseudo-count 6) and clamped to 0.04–1.00. A category with one noisy live protocol stays near the market ratio instead of inheriting its outlier.</p>
       <div id="calTable"></div>
-    </div>
-    <div>
       <h3>Momentum, age, chains</h3>
       <ul>
         <li><strong>Momentum</strong> = 1 + 0.35&middot;tanh(7d change / 25). A +25% week lifts value by about 27%; a wild +4,000% week saturates at +35% instead of swamping TVL. Missing data counts as neutral.</li>
         <li><strong>Tokenless age</strong> = 0.75 + 0.45&middot;(1 &minus; e<sup>&minus;age/540d</sup>). A protocol that has run for years with no token recorded is a stronger launch candidate than one listed last month; the factor saturates near 1.20.</li>
         <li><strong>Chain breadth</strong> = 1 + 0.04&middot;ln(chains), capped at 1.12. Operating on many chains widens the future token's user base, but only slightly.</li>
       </ul>
-      <h3>What the model does not claim</h3>
-      <p>An implied value is this board's claim about what a token would be worth if the protocol's record stayed as it is. It does not predict whether or when a token is issued. "Records no token" is DefiLlama's record, not proof that no token exists.</p>
+      <h3>Farm verdicts, with the assumptions showing</h3>
+      <p>Net $/h = (expected reward &minus; gas and slippage cost) / hands-on hours. Expected reward assumes an airdrop pool of 5% of expected value and competing farm capital of $250k plus 1% of TVL; each plan's share is its deployed capital over that pool. Every detail view shows the 2.5% and 10% pool sensitivities beside the headline, because the verdict is a scenario estimate, not a promise. Verdicts: <strong>Farm</strong> at $10/h or more, <strong>Farm small</strong> at $2–10/h, <strong>Watch</strong> below $2/h.</p>
+      <h3>What the models do not claim</h3>
+      <p>An expected value is this board's claim about probability-weighted worth if the protocol's record stayed as it is. "Records no token" is DefiLlama's record, not proof that no token exists, and no odds figure here guarantees a launch, an airdrop, or eligibility.</p>
     </div>
   </div>
 </section>
