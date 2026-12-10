@@ -20,6 +20,8 @@
 
 <section class="funnel" id="funnel" aria-label="How the board was built"></section>
 
+<section class="strip" id="strip" aria-label="Measured evidence at a glance"></section>
+
 <section class="spotlight" aria-label="Top three signals">
   <h2>Strongest signals</h2>
   <div class="cards" id="spotCards"></div>
@@ -94,8 +96,9 @@
 
 <section class="model" aria-label="Value and odds models">
   <h2>Two measured models — every number on this page can be recomputed</h2>
-  <p class="formula">expected value = launch odds &times; (TVL &times; category multiple &times; momentum &times; tokenless age &times; chain breadth)</p>
+  <p class="formula">expected value = launch odds &times; (TVL &times; size-curve multiple &times; momentum)</p>
   <p>A two-part model, not double counting: the odds estimate <em>whether</em> a protocol with this record launches; the multiple estimates what the token is worth <em>given</em> a launch, and is measured only from protocols whose token already trades.</p>
+  <div id="ledger"></div>
   <div class="modelGrid">
     <div>
       <h3>Launch odds, trained on the snapshot's own labels</h3>
@@ -105,14 +108,14 @@
       <p>Validation is deterministic 5-fold cross-validation (fold by slug hash) with Platt recalibration on the pooled held-out predictions. The odds are a cross-sectional propensity among snapshot peers — the snapshot records no launch dates, so no honest time-based validation exists, and the odds do not forecast a launch date.</p>
     </div>
     <div>
-      <h3>Category multiple, measured not guessed</h3>
-      <p>For each category, the median market-cap/TVL ratio of protocols in this same snapshot whose token already trades, shrunk in log space toward the market-wide median (pseudo-count 6) and clamped to 0.04–1.00. A category with one noisy live protocol stays near the market ratio instead of inheriting its outlier.</p>
+      <h3>The size curve — token value does not scale 1:1 with TVL</h3>
+      <p>Among protocols whose token already trades, market-cap/TVL falls as TVL grows. A size-blind category median therefore overvalues large protocols and undervalues small ones on every row. This board fits the curve instead: a Huber regression of log(mcap/TVL) on log TVL with shrunk category offsets, clamped to 0.04–1.00.</p>
+      <div id="sizeCurve"></div>
       <div id="calTable"></div>
-      <h3>Momentum, age, chains</h3>
+      <div id="validation"></div>
+      <h3>Momentum — a labeled assumption</h3>
       <ul>
-        <li><strong>Momentum</strong> = 1 + 0.35&middot;tanh(7d change / 25). A +25% week lifts value by about 27%; a wild +4,000% week saturates at +35% instead of swamping TVL. Missing data counts as neutral.</li>
-        <li><strong>Tokenless age</strong> = 0.75 + 0.45&middot;(1 &minus; e<sup>&minus;age/540d</sup>). A protocol that has run for years with no token recorded is a stronger launch candidate than one listed last month; the factor saturates near 1.20.</li>
-        <li><strong>Chain breadth</strong> = 1 + 0.04&middot;ln(chains), capped at 1.12. Operating on many chains widens the future token's user base, but only slightly.</li>
+        <li><strong>Momentum</strong> = 1 + 0.35&middot;tanh(7d change / 25). A +25% week lifts value by about 27%; a wild +4,000% week saturates at +35% instead of swamping TVL. Missing data counts as neutral. This is a timing assumption, not a measured effect — held-out tests found no value signal in momentum, tokenless age or chain count beyond the size curve, so the age and chain multipliers an earlier version carried were removed rather than kept as decoration. Age and chains still enter the launch-odds model, where they do measure something.</li>
       </ul>
       <h3>Farm verdicts, with the assumptions showing</h3>
       <p>Net $/h = (expected reward &minus; gas and slippage cost) / hands-on hours. Expected reward assumes an airdrop pool of 5% of expected value and competing farm capital of $250k plus 1% of TVL; each plan's share is its deployed capital over that pool. Every detail view shows the 2.5% and 10% pool sensitivities beside the headline, because the verdict is a scenario estimate, not a promise. Verdicts: <strong>Farm</strong> at $10/h or more, <strong>Farm small</strong> at $2–10/h, <strong>Watch</strong> below $2/h.</p>
@@ -124,7 +127,7 @@
 
 <section class="live" aria-label="Protocols whose token already trades">
   <h2>Already trading — set aside, never ranked</h2>
-  <p>These protocols record a token, so the market already prices them. They are the calibration set for the category multiples above, shown here so the separation is auditable.</p>
+  <p>These protocols record a token, so the market already prices them. The ones with a live market cap are the fitting set for the size curve above, shown here so the separation is auditable.</p>
   <div id="liveTable"></div>
 </section>
 

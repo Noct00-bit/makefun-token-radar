@@ -1,7 +1,7 @@
 // Token Launch Radar — entrypoint (Node 22, standard library only).
 //
 // Reads the sealed snapshot at /input/snapshot.json, scores every protocol
-// that records no token with the calibrated model in lib/model.ts, writes
+// that records no token with the measured models in lib/model.ts, writes
 // /output/board.json and /output/data.js, copies dashboard/ and screenshots/
 // to /output, and writes /output/dossier.json with buildDossier from
 // vendor/makefun-board.ts. Two runs on the same snapshot write identical

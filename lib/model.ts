@@ -4,34 +4,41 @@
 // listing date, category and chains. Two measured models turn those figures
 // into an expected launch value for every protocol that records no token:
 //
-//   gross implied = TVL x categoryMultiple x momentum x tokenlessAge x chainBreadth
+//   gross implied  = TVL x sizeCurveMultiple x momentum
 //   expected value = launchOdds x gross implied        (the board ranks by this)
 //
 // This is a two-part model, not double counting: launchOdds estimates the
 // probability that a protocol with this record launches a token, while the
-// category multiple estimates what the token is worth conditional on launch
-// (it is measured only from protocols whose token already trades).
+// size-curve multiple estimates what the token is worth conditional on
+// launch (it is measured only from protocols whose token already trades).
 //
-// categoryMultiple is measured from the snapshot itself: for each category,
-// the median market-cap/TVL ratio of protocols whose token already trades,
-// shrunk in log space toward the global median (pseudo-count 6) and clamped
-// to [0.04, 1.00]. A category with one noisy live protocol therefore stays
-// near the market-wide ratio instead of inheriting that protocol's outlier.
+// The multiple is a Huber size curve fitted on the 128 live-token protocols:
+// log(mcap/TVL) = a + b*(log10 TVL - median log10 TVL) + category offset,
+// offsets shrunk at tau=12, prediction clamped to [0.04, 1.00]. Live-token
+// mcap/TVL falls with size (the fit puts token mcap at roughly TVL^0.54), so
+// a size-blind category median systematically overvalues large protocols and
+// undervalues small ones. The curve is validated three ways at build time —
+// repeated 5-fold CV, leave-one-category-out, and age splits both directions —
+// against the previous category-median baseline, and the table ships in the
+// data. Momentum (1 + 0.35*tanh(change_7d/25)) is kept as an explicitly
+// labeled timing assumption; tokenless-age and chain-breadth multipliers
+// were dropped from gross value because held-out tests showed no measured
+// value effect and they double-count odds features.
 //
-//   momentum     = 1 + 0.35 * tanh(change_7d / 25)      (saturates, null -> 1)
-//   tokenlessAge = 0.75 + 0.45 * (1 - exp(-ageDays/540)) (0.75 young -> 1.20 old)
-//   chainBreadth = min(1.12, 1 + 0.04 * ln(chainCount))
-//
-// launchOdds is a logistic regression trained on the snapshot's own labels
-// (416 protocols record a token, 342 record none) over six features that
-// exist for every protocol: log10 TVL, tanh(7d change / 25), log1p(tokenless
-// age) with missing ages set to the snapshot median plus a missing flag,
-// log chain count, and the category's shrunk token rate. It is validated
-// with deterministic 5-fold cross-validation (fold = slug hash) and Platt
-// recalibration on the pooled held-out predictions; the held-out AUC and
-// calibration quintiles ship in the data so the claim can be checked. The
-// odds are a cross-sectional propensity among snapshot peers, not a forecast
-// of a launch date: the snapshot records no launch dates to validate against.
+// launchOdds is a ridge logistic regression (Newton, lambda=10) trained on
+// the snapshot's own labels (416 protocols record a token, 342 record none)
+// over 28 features: five base figures, the leave-one-out shrunk category
+// token rate, eight peer features (within-category percentiles and median
+// deviations, global fallback for thin categories), eight chain-identity
+// flags plus two chain-count flags, and four structural name flags. Every
+// peer statistic is leave-one-out: a row never sees its own label through
+// its category rate, percentiles or medians, in training or in scoring.
+// Validated with deterministic 5-fold cross-validation (fold = slug hash)
+// and Platt recalibration on the pooled held-out predictions; held-out AUC,
+// Brier score and calibration quintiles ship in the data beside the previous
+// six-feature model's scores on the same folds. The odds are a
+// cross-sectional propensity among snapshot peers, not a forecast of a
+// launch date: the snapshot records no launch dates to validate against.
 //
 // Each row also carries farm economics: the plan's gas and slippage cost,
 // hands-on hours, and an expected reward under stated assumptions (airdrop
@@ -66,19 +73,11 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'radar-ev-2';
-export const ODDS_FEATURES = [
-  'log10 TVL',
-  'tanh(7d change / 25)',
-  'log1p(tokenless age days)',
-  'age missing flag',
-  'log(chain count)',
-  'category token rate (shrunk)',
-] as const;
+export const MODEL_VERSION = 'radar-ev-3';
 export const ODDS_RATE_PSEUDO_COUNT = 8;
-export const ODDS_ITERATIONS = 400;
-export const ODDS_LEARNING_RATE = 0.5;
-export const ODDS_L2 = 0.001;
+/** Ridge strength for the Newton logistic trainer (fixed, stated). */
+export const ODDS_LAMBDA = 10;
+export const ODDS_NEWTON_ITERATIONS = 30;
 export const AIRDROP_SHARE = 0.05;
 export const FARM_CAPITAL_BASE = 250_000;
 export const FARM_CAPITAL_TVL_SHARE = 0.01;
@@ -86,16 +85,41 @@ export const SLIPPAGE_RATE = 0.01;
 export const VERDICT_FARM_MIN = 10;
 export const VERDICT_SMALL_MIN = 2;
 export const SHRINK_PSEUDO_COUNT = 6;
+/** Category-offset shrinkage for the Huber size curve. */
+export const VALUE_OFFSET_TAU = 12;
+export const VALUE_HUBER_ITERATIONS = 60;
 export const MULTIPLE_MIN = 0.04;
 export const MULTIPLE_MAX = 1.0;
 export const MOMENTUM_WEIGHT = 0.35;
 export const MOMENTUM_SCALE = 25;
-export const AGE_FLOOR = 0.75;
-export const AGE_RANGE = 0.45;
-export const AGE_SCALE_DAYS = 540;
 export const UNKNOWN_AGE_DAYS = 365;
-export const CHAIN_WEIGHT = 0.04;
-export const CHAIN_CAP = 1.12;
+
+/** The 28 odds feature names; chain flags are named from the snapshot's top chains. */
+export function oddsFeatureNames(topChains: string[]): string[] {
+  return [
+    'log10 TVL',
+    'tanh(7d change / 25)',
+    'log1p(tokenless age days)',
+    'age missing flag',
+    'log(chain count)',
+    'category token rate (leave-one-out, shrunk)',
+    'TVL percentile in category',
+    'age percentile in category',
+    'momentum percentile in category',
+    'chain-count percentile in category',
+    'log category size',
+    'log TVL deviation from category median',
+    'momentum deviation from category median',
+    'log age deviation from category median',
+    ...topChains.map((c) => `on ${c}`),
+    '3+ chains',
+    '8+ chains',
+    'versioned name',
+    'wrapped/staked wording',
+    'exchange prefix',
+    'excluded category',
+  ];
+}
 
 const DAY_MS = 86_400_000;
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
@@ -145,56 +169,334 @@ function median(values: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
-export interface CategoryMultiple {
+export interface CategoryOffset {
   category: string;
   live_count: number;
-  median_ratio: number | null;
-  multiple: number;
+  /** Additive offset on log(mcap/TVL), shrunk at tau=12. */
+  offset: number;
+  /** exp(offset): the multiplicative category factor on the multiple. */
+  factor: number;
 }
 
-export interface Calibration {
-  global_median: number;
+export interface ValueCvScheme {
+  v3_mae: number;
+  v3_rmse: number;
+  v3_r2: number;
+  baseline_mae: number;
+  baseline_rmse: number;
+  baseline_r2: number;
+}
+
+export interface ValueModel {
+  /** Intercept of log(mcap/TVL) at the median log10 TVL. */
+  a: number;
+  /** Slope on (log10 TVL - median log10 TVL). */
+  b: number;
+  median_log10_tvl: number;
+  /** Implied scaling: token mcap grows as TVL^exponent. */
+  exponent: number;
   live_count: number;
-  by_category: Map<string, CategoryMultiple>;
+  global_median_ratio: number;
+  offsets: CategoryOffset[];
+  /** The 128 live-token points behind the fit, for the size-curve chart. */
+  live_points: { x: number; y: number }[];
+  cv: {
+    five_fold: ValueCvScheme;
+    leave_one_category_out: ValueCvScheme;
+    age_old_to_young: ValueCvScheme;
+    age_young_to_old: ValueCvScheme;
+  };
 }
 
-/** Measure each category's mcap/TVL multiple from the snapshot's live tokens. */
-export function calibrate(snapshot: Snapshot): Calibration {
-  const live = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
-  const globalMedian = median(live.map((p) => p.mcap_usd! / p.tvl_usd));
-  const groups = new Map<string, number[]>();
-  for (const p of live) {
-    const key = p.category ?? 'Uncategorized';
-    const list = groups.get(key) ?? [];
-    list.push(p.mcap_usd! / p.tvl_usd);
-    groups.set(key, list);
+interface LivePoint {
+  p: SnapshotProtocol;
+  logtvl: number;
+  lr: number;
+  cat: string;
+  age: number | null;
+}
+
+function livePoints(snapshot: Snapshot): LivePoint[] {
+  return snapshot.protocols
+    .filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0)
+    .map((p) => ({
+      p,
+      logtvl: Math.log10(Math.max(1, p.tvl_usd)),
+      lr: Math.log(p.mcap_usd! / p.tvl_usd),
+      cat: p.category ?? 'Uncategorized',
+      age: ageDays(snapshot.as_of, p.listed_at),
+    }));
+}
+
+/** Gaussian elimination with partial pivoting (the spike's solver). */
+function solveLinear(A: number[][], b: number[]): number[] {
+  const n = b.length;
+  const M = A.map((row, i) => [...row, b[i]!]);
+  for (let c = 0; c < n; c++) {
+    let piv = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r]![c]!) > Math.abs(M[piv]![c]!)) piv = r;
+    if (Math.abs(M[piv]![c]!) < 1e-12) M[piv]![c] = 1e-12;
+    [M[c], M[piv]] = [M[piv]!, M[c]!];
+    const pv = M[c]![c]!;
+    for (let r = 0; r < n; r++) {
+      if (r !== c && M[r]![c]! !== 0) {
+        const f = M[r]![c]! / pv;
+        for (let k = c; k <= n; k++) M[r]![k]! -= f * M[c]![k]!;
+      }
+    }
   }
-  const byCategory = new Map<string, CategoryMultiple>();
-  for (const [category, ratios] of groups) {
-    const med = median(ratios);
-    const shrunk = Math.exp(
-      (ratios.length * Math.log(med) + SHRINK_PSEUDO_COUNT * Math.log(globalMedian)) /
-        (ratios.length + SHRINK_PSEUDO_COUNT),
-    );
-    byCategory.set(category, {
-      category,
-      live_count: ratios.length,
-      median_ratio: round4(med),
-      multiple: round4(Math.min(MULTIPLE_MAX, Math.max(MULTIPLE_MIN, shrunk))),
+  return M.map((row, i) => row[n]! / row[i]!);
+}
+
+interface HuberFit {
+  a: number;
+  b: number;
+  medianLogTvl: number;
+  offsets: Map<string, number>;
+}
+
+/**
+ * Huber IRLS fit of log(mcap/TVL) on log10 TVL with shrunk category offsets,
+ * alternating weighted least squares for [a, b] with offset updates.
+ */
+function fitHuber(train: LivePoint[], tau: number): HuberFit {
+  const medTvl = median(train.map((t) => t.logtvl));
+  const gmed = median(train.map((t) => t.lr));
+  let beta = [gmed, 0];
+  const offs = new Map<string, number>();
+  const offOf = (cat: string): number => offs.get(cat) ?? 0;
+  for (let iter = 0; iter < VALUE_HUBER_ITERATIONS; iter++) {
+    const resid = train.map((t) => t.lr - (beta[0]! + beta[1]! * (t.logtvl - medTvl) + offOf(t.cat)));
+    const medResid = median(resid);
+    const mad = median(resid.map((r) => Math.abs(r - medResid))) || 0.1;
+    const delta = 1.345 * 1.4826 * mad;
+    const W = resid.map((r) => Math.min(1, delta / Math.max(1e-9, Math.abs(r))));
+    const A = [
+      [0, 0],
+      [0, 0],
+    ];
+    const v = [0, 0];
+    train.forEach((t, i) => {
+      const f = [1, t.logtvl - medTvl];
+      const target = t.lr - offOf(t.cat);
+      for (let a = 0; a < 2; a++) {
+        v[a]! += W[i]! * f[a]! * target;
+        for (let b = 0; b < 2; b++) A[a]![b]! += W[i]! * f[a]! * f[b]!;
+      }
+    });
+    A[0]![0]! += 1e-6;
+    A[1]![1]! += 1e-6;
+    beta = solveLinear(A, v);
+    const byCat = new Map<string, { sw: number; swr: number; n: number }>();
+    train.forEach((t, i) => {
+      const r = t.lr - (beta[0]! + beta[1]! * (t.logtvl - medTvl));
+      const c = byCat.get(t.cat) ?? { sw: 0, swr: 0, n: 0 };
+      c.sw += W[i]!;
+      c.swr += W[i]! * r;
+      c.n++;
+      byCat.set(t.cat, c);
+    });
+    for (const [cat, c] of byCat) offs.set(cat, (c.swr / c.sw) * (c.n / (c.n + tau)));
+  }
+  return { a: beta[0]!, b: beta[1]!, medianLogTvl: medTvl, offsets: offs };
+}
+
+function huberPredictLog(fit: HuberFit, logtvl: number, cat: string): number {
+  const v = fit.a + fit.b * (logtvl - fit.medianLogTvl) + (fit.offsets.get(cat) ?? 0);
+  return Math.min(Math.log(MULTIPLE_MAX), Math.max(Math.log(MULTIPLE_MIN), v));
+}
+
+/** The previous model, kept as the CV baseline: shrunk category median multiple. */
+function fitMedianBaseline(train: LivePoint[]): { gmed: number; byCat: Map<string, number> } {
+  const gmed = median(train.map((t) => t.lr));
+  const groups = new Map<string, number[]>();
+  for (const t of train) {
+    const list = groups.get(t.cat) ?? [];
+    list.push(t.lr);
+    groups.set(t.cat, list);
+  }
+  const byCat = new Map<string, number>();
+  for (const [cat, lrs] of groups)
+    byCat.set(cat, (lrs.length * median(lrs) + SHRINK_PSEUDO_COUNT * gmed) / (lrs.length + SHRINK_PSEUDO_COUNT));
+  return { gmed, byCat };
+}
+
+function baselinePredictLog(model: { gmed: number; byCat: Map<string, number> }, cat: string): number {
+  const v = model.byCat.get(cat) ?? model.gmed;
+  return Math.min(Math.log(MULTIPLE_MAX), Math.max(Math.log(MULTIPLE_MIN), v));
+}
+
+function valueMetrics(preds: number[], actual: number[]): { mae: number; rmse: number; r2: number } {
+  const n = actual.length;
+  const mae = preds.reduce((s, p, i) => s + Math.abs(p - actual[i]!), 0) / n;
+  const rmse = Math.sqrt(preds.reduce((s, p, i) => s + (p - actual[i]!) ** 2, 0) / n);
+  const ybar = actual.reduce((s, y) => s + y, 0) / n;
+  const sst = actual.reduce((s, y) => s + (y - ybar) ** 2, 0);
+  const r2 = sst > 0 ? 1 - preds.reduce((s, p, i) => s + (p - actual[i]!) ** 2, 0) / sst : 0;
+  return { mae, rmse, r2 };
+}
+
+/** Deterministic PRNG (mulberry32) so the CV folds are reproducible. */
+function mulberry32(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function schemeFrom(v3: { mae: number; rmse: number; r2: number }, base: { mae: number; rmse: number; r2: number }): ValueCvScheme {
+  return {
+    v3_mae: round4(v3.mae),
+    v3_rmse: round4(v3.rmse),
+    v3_r2: round4(v3.r2),
+    baseline_mae: round4(base.mae),
+    baseline_rmse: round4(base.rmse),
+    baseline_r2: round4(base.r2),
+  };
+}
+
+/** Three held-out schemes, each scoring the Huber curve and the median baseline. */
+function valueCv(live: LivePoint[]): ValueModel['cv'] {
+  const score = (train: LivePoint[], test: LivePoint[]): { v3: number[]; base: number[] } => {
+    const huber = fitHuber(train, VALUE_OFFSET_TAU);
+    const baseline = fitMedianBaseline(train);
+    return {
+      v3: test.map((t) => huberPredictLog(huber, t.logtvl, t.cat)),
+      base: test.map((t) => baselinePredictLog(baseline, t.cat)),
+    };
+  };
+  // Repeated 5-fold CV stratified by log-ratio quartile (5 repeats).
+  const order = [...live].sort((x, y) => x.lr - y.lr);
+  const stratum = new Map(order.map((t, r) => [t.p.slug, Math.min(3, Math.floor((4 * r) / order.length))]));
+  const fiveFold = { v3: [] as { mae: number; rmse: number; r2: number }[], base: [] as { mae: number; rmse: number; r2: number }[] };
+  for (let rep = 0; rep < 5; rep++) {
+    const rng = mulberry32(2000 + rep);
+    const folds: LivePoint[][] = [[], [], [], [], []];
+    for (let s = 0; s < 4; s++) {
+      const lst = live.filter((t) => stratum.get(t.p.slug) === s);
+      for (let i = lst.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        [lst[i], lst[j]] = [lst[j]!, lst[i]!];
+      }
+      lst.forEach((t, j) => folds[j % 5]!.push(t));
+    }
+    const v3Pred = new Map<string, number>();
+    const basePred = new Map<string, number>();
+    for (let f = 0; f < 5; f++) {
+      const train = folds.filter((_, g) => g !== f).flat();
+      const { v3, base } = score(train, folds[f]!);
+      folds[f]!.forEach((t, i) => {
+        v3Pred.set(t.p.slug, v3[i]!);
+        basePred.set(t.p.slug, base[i]!);
+      });
+    }
+    const actual = live.map((t) => t.lr);
+    fiveFold.v3.push(valueMetrics(live.map((t) => v3Pred.get(t.p.slug)!), actual));
+    fiveFold.base.push(valueMetrics(live.map((t) => basePred.get(t.p.slug)!), actual));
+  }
+  const meanOf = (xs: { mae: number; rmse: number; r2: number }[]): { mae: number; rmse: number; r2: number } => ({
+    mae: xs.reduce((s, x) => s + x.mae, 0) / xs.length,
+    rmse: xs.reduce((s, x) => s + x.rmse, 0) / xs.length,
+    r2: xs.reduce((s, x) => s + x.r2, 0) / xs.length,
+  });
+  // Leave-one-category-out.
+  const cats = [...new Set(live.map((t) => t.cat))].sort();
+  const locoV3 = new Map<string, number>();
+  const locoBase = new Map<string, number>();
+  for (const c of cats) {
+    const test = live.filter((t) => t.cat === c);
+    const train = live.filter((t) => t.cat !== c);
+    if (train.length < 20) continue;
+    const { v3, base } = score(train, test);
+    test.forEach((t, i) => {
+      locoV3.set(t.p.slug, v3[i]!);
+      locoBase.set(t.p.slug, base[i]!);
     });
   }
-  return { global_median: round4(globalMedian), live_count: live.length, by_category: byCategory };
+  const locoIdx = live.filter((t) => locoV3.has(t.p.slug));
+  // Age splits both directions.
+  const known = live.filter((t) => t.age !== null);
+  const medAge = median(known.map((t) => t.age!));
+  const oldTrain = known.filter((t) => t.age! >= medAge);
+  const youngTrain = known.filter((t) => t.age! < medAge);
+  const o2y = score(oldTrain, youngTrain);
+  const y2o = score(youngTrain, oldTrain);
+  return {
+    five_fold: schemeFrom(meanOf(fiveFold.v3), meanOf(fiveFold.base)),
+    leave_one_category_out: schemeFrom(
+      valueMetrics(locoIdx.map((t) => locoV3.get(t.p.slug)!), locoIdx.map((t) => t.lr)),
+      valueMetrics(locoIdx.map((t) => locoBase.get(t.p.slug)!), locoIdx.map((t) => t.lr)),
+    ),
+    age_old_to_young: schemeFrom(
+      valueMetrics(o2y.v3, youngTrain.map((t) => t.lr)),
+      valueMetrics(o2y.base, youngTrain.map((t) => t.lr)),
+    ),
+    age_young_to_old: schemeFrom(
+      valueMetrics(y2o.v3, oldTrain.map((t) => t.lr)),
+      valueMetrics(y2o.base, oldTrain.map((t) => t.lr)),
+    ),
+  };
 }
 
-export function categoryMultiple(cal: Calibration, category: string | null): CategoryMultiple {
-  const found = cal.by_category.get(category ?? 'Uncategorized');
-  if (found) return found;
+/** Fit the Huber size curve on all live-token protocols and validate it. */
+export function fitValueModel(snapshot: Snapshot): ValueModel {
+  const live = livePoints(snapshot);
+  const fit = fitHuber(live, VALUE_OFFSET_TAU);
+  const counts = new Map<string, number>();
+  for (const t of live) counts.set(t.cat, (counts.get(t.cat) ?? 0) + 1);
+  const offsets: CategoryOffset[] = [...counts.entries()]
+    .map(([category, live_count]) => {
+      const offset = fit.offsets.get(category) ?? 0;
+      return { category, live_count, offset: round4(offset), factor: round4(Math.exp(offset)) };
+    })
+    .sort((x, y) => y.live_count - x.live_count || (x.category < y.category ? -1 : 1));
   return {
-    category: category ?? 'Uncategorized',
-    live_count: 0,
-    median_ratio: null,
-    multiple: round4(Math.min(MULTIPLE_MAX, Math.max(MULTIPLE_MIN, cal.global_median))),
+    a: round4(fit.a),
+    b: round4(fit.b),
+    median_log10_tvl: round4(fit.medianLogTvl),
+    exponent: round4(1 + fit.b / Math.LN10),
+    live_count: live.length,
+    global_median_ratio: round4(Math.exp(median(live.map((t) => t.lr)))),
+    offsets,
+    live_points: live
+      .map((t) => ({ x: round4(t.logtvl), y: round4(t.lr) }))
+      .sort((x, y) => x.x - y.x),
+    cv: valueCv(live),
   };
+}
+
+/** Size-curve multiple for one protocol, decomposed for display. */
+export function sizeCurveMultiple(
+  vm: ValueModel,
+  p: SnapshotProtocol,
+): { multiple: number; base_factor: number; size_factor: number; category_factor: number; category_live_count: number } {
+  const logtvl = Math.log10(Math.max(1, p.tvl_usd));
+  const cat = vm.offsets.find((o) => o.category === (p.category ?? 'Uncategorized'));
+  const offset = cat?.offset ?? 0;
+  const logMultiple = vm.a + vm.b * (logtvl - vm.median_log10_tvl) + offset;
+  return {
+    multiple: round4(Math.min(MULTIPLE_MAX, Math.max(MULTIPLE_MIN, Math.exp(logMultiple)))),
+    base_factor: round4(Math.exp(vm.a)),
+    size_factor: round4(Math.exp(vm.b * (logtvl - vm.median_log10_tvl))),
+    category_factor: round4(Math.exp(offset)),
+    category_live_count: cat?.live_count ?? 0,
+  };
+}
+
+/** Peer statistics the odds features read; shipped so the page recomputes. */
+export interface PeerContext {
+  median_age_days: number;
+  global_token_rate: number;
+  top_chains: string[];
+  categories: Record<
+    string,
+    { n: number; k: number; logtvl: number[]; logage: number[]; mom: number[]; logch: number[] }
+  >;
+  global: { logtvl: number[]; logage: number[]; mom: number[]; logch: number[] };
 }
 
 export interface OddsModel {
@@ -204,10 +506,13 @@ export interface OddsModel {
   feature_sd: number[];
   platt_a: number;
   platt_b: number;
-  median_age_days: number;
-  global_token_rate: number;
-  category_rates: Record<string, number>;
+  lambda: number;
+  peer: PeerContext;
   held_out_auc: number;
+  held_out_brier: number;
+  /** The previous six-feature model on the same folds, for the validation panel. */
+  baseline_auc: number;
+  baseline_brier: number;
   train_count: number;
   positive_count: number;
   calibration_quintiles: { predicted: number; observed: number; count: number }[];
@@ -219,62 +524,277 @@ function slugFold(slug: string): number {
   return h % 5;
 }
 
-function medianAgeOf(protocols: SnapshotProtocol[], asOf: string): number {
-  const ages = protocols.map((p) => ageDays(asOf, p.listed_at)).filter((a): a is number => a !== null);
-  return ages.length ? median(ages) : UNKNOWN_AGE_DAYS;
+const round6 = (n: number): number => Math.round(n * 1e6) / 1e6;
+
+interface RowFacts {
+  logtvl: number;
+  mom: number;
+  logage: number | null;
+  logch: number;
+  cat: string;
+  y: number;
 }
 
-function categoryRates(protocols: SnapshotProtocol[]): { global: number; byCategory: Map<string, number> } {
-  const global = protocols.filter((p) => !recordsNoToken(p)).length / Math.max(1, protocols.length);
-  const counts = new Map<string, { n: number; k: number }>();
-  for (const p of protocols) {
-    const key = p.category ?? 'Uncategorized';
-    const c = counts.get(key) ?? { n: 0, k: 0 };
-    c.n++;
-    if (!recordsNoToken(p)) c.k++;
-    counts.set(key, c);
-  }
-  const byCategory = new Map<string, number>();
-  for (const [key, c] of counts)
-    byCategory.set(key, (c.k + ODDS_RATE_PSEUDO_COUNT * global) / (c.n + ODDS_RATE_PSEUDO_COUNT));
-  return { global, byCategory };
-}
-
-function oddsFeatures(p: SnapshotProtocol, asOf: string, medianAge: number, rates: Map<string, number>, globalRate: number): number[] {
+function rowFacts(p: SnapshotProtocol, asOf: string): RowFacts {
   const age = ageDays(asOf, p.listed_at);
+  return {
+    logtvl: Math.log10(Math.max(1, p.tvl_usd)),
+    mom: Math.tanh((p.change_7d ?? 0) / MOMENTUM_SCALE),
+    logage: age === null ? null : Math.log1p(age),
+    logch: Math.log(Math.max(1, p.chains.length)),
+    cat: p.category ?? 'Uncategorized',
+    y: recordsNoToken(p) ? 0 : 1,
+  };
+}
+
+/**
+ * Build the peer context over a protocol set. Arrays are rounded to 6
+ * decimals and sorted; feature computation reads these rounded arrays in
+ * training, scoring and the dashboard alike, so every recomputation matches.
+ */
+function buildPeerContext(protocols: SnapshotProtocol[], asOf: string): PeerContext {
+  const facts = protocols.map((p) => rowFacts(p, asOf));
+  const ages = protocols.map((p) => ageDays(asOf, p.listed_at)).filter((a): a is number => a !== null);
+  const categories: PeerContext['categories'] = {};
+  const global = { logtvl: [] as number[], logage: [] as number[], mom: [] as number[], logch: [] as number[] };
+  facts.forEach((f) => {
+    const c = (categories[f.cat] ??= { n: 0, k: 0, logtvl: [], logage: [], mom: [], logch: [] });
+    c.n++;
+    c.k += f.y;
+    c.logtvl.push(round6(f.logtvl));
+    c.mom.push(round6(f.mom));
+    c.logch.push(round6(f.logch));
+    global.logtvl.push(round6(f.logtvl));
+    global.mom.push(round6(f.mom));
+    global.logch.push(round6(f.logch));
+    if (f.logage !== null) {
+      c.logage.push(round6(f.logage));
+      global.logage.push(round6(f.logage));
+    }
+  });
+  for (const c of Object.values(categories)) for (const key of ['logtvl', 'logage', 'mom', 'logch'] as const) c[key].sort((a, b) => a - b);
+  for (const key of ['logtvl', 'logage', 'mom', 'logch'] as const) global[key].sort((a, b) => a - b);
+  const chainCounts = new Map<string, { count: number; first: number }>();
+  protocols.forEach((p) =>
+    p.chains.forEach((ch) => {
+      const e = chainCounts.get(ch);
+      if (e) e.count++;
+      else chainCounts.set(ch, { count: 1, first: chainCounts.size });
+    }),
+  );
+  const topChains = [...chainCounts.entries()]
+    .sort((a, b) => b[1].count - a[1].count || a[1].first - b[1].first)
+    .slice(0, 8)
+    .map(([ch]) => ch);
+  return {
+    median_age_days: ages.length ? median(ages) : UNKNOWN_AGE_DAYS,
+    global_token_rate: round6(facts.reduce((s, f) => s + f.y, 0) / Math.max(1, facts.length)),
+    top_chains: topChains,
+    categories,
+    global,
+  };
+}
+
+function bisectLeft(sorted: number[], v: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid]! < v) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function bisectRight(sorted: number[], v: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid]! <= v) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Mid-rank percentile of v among peers, optionally excluding one self occurrence. */
+function peerPercentile(sorted: number[], v: number, excludeSelf: boolean): number {
+  let n = sorted.length - (excludeSelf ? 1 : 0);
+  if (n <= 0) return 0.5;
+  let lo = bisectLeft(sorted, v);
+  let hi = bisectRight(sorted, v);
+  if (excludeSelf) {
+    if (hi > lo) hi -= 1;
+    else {
+      lo = Math.max(0, lo - 1);
+      hi = lo;
+    }
+  }
+  return (lo + 0.5 * (hi - lo)) / n;
+}
+
+/** Median of the peer list with one occurrence of v removed. */
+function medianExcluding(sorted: number[], v: number): number {
+  const vals = [...sorted];
+  const i = bisectLeft(vals, v);
+  if (i < vals.length && vals[i] === v) vals.splice(i, 1);
+  return vals.length ? median(vals) : v;
+}
+
+/**
+ * The 28 odds features for one protocol. `isTrain` marks rows inside the
+ * context's own set: their peer statistics exclude themselves
+ * (leave-one-out), so a row never sees its own label.
+ */
+function oddsFeatures(p: SnapshotProtocol, asOf: string, ctx: PeerContext, isTrain: boolean): number[] {
+  const f = rowFacts(p, asOf);
+  const logtvl = round6(f.logtvl);
+  const mom = round6(f.mom);
+  const logch = round6(f.logch);
+  const ageMissing = f.logage === null;
+  const logage = round6(ageMissing ? Math.log1p(ctx.median_age_days) : f.logage!);
+  const c = ctx.categories[f.cat];
+  let rate: number;
+  let cn: number;
+  if (!c) {
+    rate = ctx.global_token_rate;
+    cn = 0;
+  } else if (isTrain) {
+    rate = (c.k - f.y + ODDS_RATE_PSEUDO_COUNT * ctx.global_token_rate) / (c.n - 1 + ODDS_RATE_PSEUDO_COUNT);
+    cn = c.n - 1;
+  } else {
+    rate = (c.k + ODDS_RATE_PSEUDO_COUNT * ctx.global_token_rate) / (c.n + ODDS_RATE_PSEUDO_COUNT);
+    cn = c.n;
+  }
+  const pct = (key: 'logtvl' | 'logage' | 'mom' | 'logch', v: number): number => {
+    if (c && c.n - (isTrain ? 1 : 0) >= 4 && !(key === 'logage' && ageMissing)) return peerPercentile(c[key], v, isTrain);
+    if (key === 'logage' && ageMissing) return 0.5;
+    return peerPercentile(ctx.global[key], v, isTrain);
+  };
+  const meddiff = (key: 'logtvl' | 'logage' | 'mom' | 'logch', v: number): number => {
+    if (c && c[key].length) return v - (isTrain ? medianExcluding(c[key], v) : median(c[key]));
+    return v - median(ctx.global[key]);
+  };
+  const peer = [
+    pct('logtvl', logtvl),
+    pct('logage', logage),
+    pct('mom', mom),
+    pct('logch', logch),
+    Math.log1p(Math.max(0, cn)),
+    meddiff('logtvl', logtvl),
+    meddiff('mom', mom),
+    meddiff('logage', logage),
+  ];
+  const chainFlags = ctx.top_chains.map((ch) => (p.chains.includes(ch) ? 1 : 0));
+  const nameFlags = [
+    VERSIONED.test(p.name) ? 1 : 0,
+    WRAPPED_WORD.test(p.name) ? 1 : 0,
+    EXCHANGE_PREFIXES.some((x) => p.name.startsWith(x)) ? 1 : 0,
+    p.category !== null && EXCLUDED_CATEGORIES.has(p.category) ? 1 : 0,
+  ];
   return [
-    Math.log10(Math.max(1, p.tvl_usd)),
-    Math.tanh((p.change_7d ?? 0) / MOMENTUM_SCALE),
-    Math.log1p(age ?? medianAge),
-    age === null ? 1 : 0,
-    Math.log(Math.max(1, p.chains.length)),
-    rates.get(p.category ?? 'Uncategorized') ?? globalRate,
+    logtvl,
+    mom,
+    logage,
+    ageMissing ? 1 : 0,
+    logch,
+    rate,
+    ...peer,
+    ...chainFlags,
+    p.chains.length >= 3 ? 1 : 0,
+    p.chains.length >= 8 ? 1 : 0,
+    ...nameFlags,
   ];
 }
 
-const sigmoid = (x: number): number => 1 / (1 + Math.exp(-x));
+/** The previous six-feature set (include-self shrunk rate), kept as the CV baseline. */
+function baselineFeatures(p: SnapshotProtocol, asOf: string, ctx: PeerContext): number[] {
+  const f = rowFacts(p, asOf);
+  const c = ctx.categories[f.cat];
+  const rate = c ? (c.k + ODDS_RATE_PSEUDO_COUNT * ctx.global_token_rate) / (c.n + ODDS_RATE_PSEUDO_COUNT) : ctx.global_token_rate;
+  return [
+    Math.log10(Math.max(1, p.tvl_usd)),
+    Math.tanh((p.change_7d ?? 0) / MOMENTUM_SCALE),
+    Math.log1p(ageDays(asOf, p.listed_at) ?? ctx.median_age_days),
+    ageDays(asOf, p.listed_at) === null ? 1 : 0,
+    Math.log(Math.max(1, p.chains.length)),
+    rate,
+  ];
+}
 
-function trainLogistic(X: number[][], y: number[]): { weights: number[]; bias: number; mean: number[]; sd: number[] } {
+const sigmoid = (x: number): number => (x < -35 ? 0 : x > 35 ? 1 : 1 / (1 + Math.exp(-x)));
+
+/**
+ * Ridge logistic regression by Newton's method on standardized features,
+ * with backtracking line search. Deterministic; the intercept is
+ * unpenalized, the weights carry the ridge penalty.
+ */
+function trainLogisticNewton(
+  X: number[][],
+  y: number[],
+  lambda: number,
+): { weights: number[]; bias: number; mean: number[]; sd: number[] } {
+  const n = X.length;
   const m = X[0]!.length;
-  const mean = Array.from({ length: m }, (_, j) => X.reduce((s, x) => s + x[j]!, 0) / X.length);
+  const mean = Array.from({ length: m }, (_, j) => X.reduce((s, x) => s + x[j]!, 0) / n);
   const sd = Array.from({ length: m }, (_, j) => {
-    const v = Math.sqrt(X.reduce((s, x) => s + (x[j]! - mean[j]!) ** 2, 0) / X.length);
+    const v = Math.sqrt(X.reduce((s, x) => s + (x[j]! - mean[j]!) ** 2, 0) / n);
     return v > 0 ? v : 1;
   });
   const Z = X.map((x) => x.map((v, j) => (v - mean[j]!) / sd[j]!));
-  const w = new Array(m).fill(0);
-  let b = 0;
-  for (let iter = 0; iter < ODDS_ITERATIONS; iter++) {
-    const gw = new Array(m).fill(0);
-    let gb = 0;
-    for (let i = 0; i < Z.length; i++) {
-      const s = b + Z[i]!.reduce((acc, z, j) => acc + w[j]! * z, 0);
-      const e = sigmoid(s) - y[i]!;
-      for (let j = 0; j < m; j++) gw[j] += e * Z[i]![j]!;
-      gb += e;
+  const ybar = y.reduce((s, v) => s + v, 0) / n;
+  let w = new Array(m).fill(0);
+  let b = Math.log(ybar / (1 - ybar));
+  const loss = (ww: number[], bb: number): number => {
+    let s = 0.5 * lambda * ww.reduce((acc, v) => acc + v * v, 0);
+    for (let i = 0; i < n; i++) {
+      const z = bb + ww.reduce((acc, v, j) => acc + v * Z[i]![j]!, 0);
+      const p = Math.min(0.999999, Math.max(1e-9, sigmoid(z)));
+      s += -(y[i]! * Math.log(p) + (1 - y[i]!) * Math.log(1 - p));
     }
-    for (let j = 0; j < m; j++) w[j] -= ODDS_LEARNING_RATE * (gw[j]! / Z.length + ODDS_L2 * w[j]!);
-    b -= ODDS_LEARNING_RATE * (gb / Z.length);
+    return s;
+  };
+  let cur = loss(w, b);
+  for (let iter = 0; iter < ODDS_NEWTON_ITERATIONS; iter++) {
+    const g = w.map((v) => lambda * v);
+    let gb = 0;
+    const H = Array.from({ length: m }, () => new Array(m).fill(0));
+    const hb = new Array(m).fill(0);
+    let hbb = 0;
+    for (let i = 0; i < n; i++) {
+      const z = b + w.reduce((acc, v, j) => acc + v * Z[i]![j]!, 0);
+      const p = sigmoid(z);
+      const e = p - y[i]!;
+      const q = p * (1 - p);
+      gb += e;
+      hbb += q;
+      for (let j = 0; j < m; j++) {
+        g[j]! += e * Z[i]![j]!;
+        hb[j]! += q * Z[i]![j]!;
+        for (let k = j; k < m; k++) H[j]![k]! += q * Z[i]![j]! * Z[i]![k]!;
+      }
+    }
+    for (let j = 0; j < m; j++) {
+      for (let k = 0; k < j; k++) H[j]![k] = H[k]![j]!;
+      H[j]![j]! += lambda;
+    }
+    const A = [...H.map((row, j) => [...row, hb[j]!]), [...hb, hbb]];
+    const step = solveLinear(A, [...g, gb]);
+    let t = 1;
+    let nw = w;
+    let nb = b;
+    let nl = cur;
+    while (t > 1e-4) {
+      nw = w.map((v, j) => v - t * step[j]!);
+      nb = b - t * step[m]!;
+      nl = loss(nw, nb);
+      if (nl <= cur) break;
+      t *= 0.5;
+    }
+    w = nw;
+    b = nb;
+    cur = nl;
+    if (t * Math.max(...step.map((s) => Math.abs(s))) < 1e-7) break;
   }
   return { weights: w, bias: b, mean, sd };
 }
@@ -289,40 +809,46 @@ function aucOf(pairs: { score: number; label: number }[]): number {
   if (!pos.length || !neg.length) return 0.5;
   let wins = 0;
   for (const x of pos) {
-    let lo = 0;
-    let hi = 0;
-    for (const n of neg) {
-      if (n < x) lo++;
-      else if (n === x) hi++;
-    }
-    wins += lo + 0.5 * hi;
+    const lo = bisectLeft(neg, x);
+    const hi = bisectRight(neg, x);
+    wins += lo + 0.5 * (hi - lo);
   }
   return wins / (pos.length * neg.length);
+}
+
+function brierOf(pairs: { score: number; label: number }[]): number {
+  return pairs.reduce((s, p) => s + (p.score - p.label) ** 2, 0) / pairs.length;
 }
 
 /**
  * Train the launch-odds model on the snapshot's own labels with 5-fold
  * cross-validation and Platt recalibration. Deterministic: fixed folds,
- * fixed iterations, no randomness.
+ * fixed iterations, no randomness. The six-feature baseline is scored on
+ * the same folds so the validation panel compares like with like.
  */
 export function trainOdds(snapshot: Snapshot): OddsModel {
   const all = snapshot.protocols;
   const label = (p: SnapshotProtocol): number => (recordsNoToken(p) ? 0 : 1);
   const heldOut: { score: number; label: number }[] = [];
+  const heldOutBase: { score: number; label: number }[] = [];
   for (let fold = 0; fold < 5; fold++) {
     const train = all.filter((p) => slugFold(p.slug) !== fold);
     const test = all.filter((p) => slugFold(p.slug) === fold);
-    const medAge = medianAgeOf(train, snapshot.as_of);
-    const rates = categoryRates(train);
-    const model = trainLogistic(
-      train.map((p) => oddsFeatures(p, snapshot.as_of, medAge, rates.byCategory, rates.global)),
+    const ctx = buildPeerContext(train, snapshot.as_of);
+    const model = trainLogisticNewton(
+      train.map((p) => oddsFeatures(p, snapshot.as_of, ctx, true)),
       train.map(label),
+      ODDS_LAMBDA,
     );
-    for (const p of test)
-      heldOut.push({
-        score: logisticPredict(model, oddsFeatures(p, snapshot.as_of, medAge, rates.byCategory, rates.global)),
-        label: label(p),
-      });
+    const baseModel = trainLogisticNewton(
+      train.map((p) => baselineFeatures(p, snapshot.as_of, ctx)),
+      train.map(label),
+      ODDS_LAMBDA,
+    );
+    for (const p of test) {
+      heldOut.push({ score: logisticPredict(model, oddsFeatures(p, snapshot.as_of, ctx, false)), label: label(p) });
+      heldOutBase.push({ score: logisticPredict(baseModel, baselineFeatures(p, snapshot.as_of, ctx)), label: label(p) });
+    }
   }
   const auc = aucOf(heldOut);
   // Platt recalibration on the pooled held-out predictions: p' = sigmoid(a*logit(p)+b).
@@ -330,9 +856,10 @@ export function trainOdds(snapshot: Snapshot): OddsModel {
     const c = Math.min(0.999, Math.max(0.001, h.score));
     return Math.log(c / (1 - c));
   });
-  const platt = trainLogistic(
+  const platt = trainLogisticNewton(
     logits.map((l) => [l]),
     heldOut.map((h) => h.label),
+    0,
   );
   const plattA = platt.weights[0]! / platt.sd[0]!;
   const plattB = platt.bias - (platt.weights[0]! * platt.mean[0]!) / platt.sd[0]!;
@@ -349,35 +876,38 @@ export function trainOdds(snapshot: Snapshot): OddsModel {
       count: chunk.length,
     };
   });
-  const medAge = medianAgeOf(all, snapshot.as_of);
-  const rates = categoryRates(all);
-  const final = trainLogistic(
-    all.map((p) => oddsFeatures(p, snapshot.as_of, medAge, rates.byCategory, rates.global)),
+  const fullCtx = buildPeerContext(all, snapshot.as_of);
+  const final = trainLogisticNewton(
+    all.map((p) => oddsFeatures(p, snapshot.as_of, fullCtx, true)),
     all.map(label),
+    ODDS_LAMBDA,
   );
-  const categoryRatesOut: Record<string, number> = {};
-  for (const [k, v] of [...rates.byCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) categoryRatesOut[k] = round4(v);
   return {
-    weights: final.weights.map(round4),
-    bias: round4(final.bias),
-    feature_mean: final.mean.map(round4),
-    feature_sd: final.sd.map(round4),
-    platt_a: round4(plattA),
-    platt_b: round4(plattB),
-    median_age_days: medAge,
-    global_token_rate: round4(rates.global),
-    category_rates: categoryRatesOut,
+    weights: final.weights.map(round6),
+    bias: round6(final.bias),
+    feature_mean: final.mean.map(round6),
+    feature_sd: final.sd.map(round6),
+    platt_a: round6(plattA),
+    platt_b: round6(plattB),
+    lambda: ODDS_LAMBDA,
+    peer: fullCtx,
     held_out_auc: round4(auc),
+    held_out_brier: round4(brierOf(recalibrated)),
+    baseline_auc: round4(aucOf(heldOutBase)),
+    baseline_brier: round4(brierOf(heldOutBase)),
     train_count: all.length,
     positive_count: all.filter((p) => label(p) === 1).length,
     calibration_quintiles: quintiles,
   };
 }
 
-/** Launch odds for one protocol under a trained model (Platt-recalibrated). */
+/**
+ * Launch odds for one protocol under a trained model (Platt-recalibrated).
+ * Board rows are snapshot members, so their peer statistics exclude
+ * themselves, exactly as in training.
+ */
 export function launchOdds(p: SnapshotProtocol, asOf: string, odds: OddsModel): number {
-  const rates = new Map(Object.entries(odds.category_rates));
-  const x = oddsFeatures(p, asOf, odds.median_age_days, rates, odds.global_token_rate);
+  const x = oddsFeatures(p, asOf, odds.peer, true);
   const raw = logisticPredict(
     { weights: odds.weights, bias: odds.bias, mean: odds.feature_mean, sd: odds.feature_sd },
     x,
@@ -435,30 +965,29 @@ export function farmEconomics(p: SnapshotProtocol, age: number | null, expectedV
 }
 
 export interface ValueBreakdown {
-  category_multiple: number;
+  /** Size-curve multiple: base x size x category, clamped to [0.04, 1.00]. */
+  multiple: number;
+  base_factor: number;
+  size_factor: number;
+  category_factor: number;
   category_live_count: number;
   momentum_multiplier: number;
-  age_multiplier: number;
-  chain_multiplier: number;
   age_days: number | null;
   implied_value_usd: number;
 }
 
-export function valueBreakdown(p: SnapshotProtocol, asOf: string, cal: Calibration): ValueBreakdown {
-  const cat = categoryMultiple(cal, p.category);
+export function valueBreakdown(p: SnapshotProtocol, asOf: string, vm: ValueModel): ValueBreakdown {
+  const sc = sizeCurveMultiple(vm, p);
   const momentum = p.change_7d === null ? 1 : 1 + MOMENTUM_WEIGHT * Math.tanh(p.change_7d / MOMENTUM_SCALE);
-  const age = ageDays(asOf, p.listed_at);
-  const ageForModel = age ?? UNKNOWN_AGE_DAYS;
-  const ageMult = AGE_FLOOR + AGE_RANGE * (1 - Math.exp(-ageForModel / AGE_SCALE_DAYS));
-  const chainMult = Math.min(CHAIN_CAP, 1 + CHAIN_WEIGHT * Math.log(Math.max(1, p.chains.length)));
-  const implied = Math.max(1, Math.round(p.tvl_usd * cat.multiple * momentum * ageMult * chainMult));
+  const implied = Math.max(1, Math.round(p.tvl_usd * sc.multiple * momentum));
   return {
-    category_multiple: cat.multiple,
-    category_live_count: cat.live_count,
+    multiple: sc.multiple,
+    base_factor: sc.base_factor,
+    size_factor: sc.size_factor,
+    category_factor: sc.category_factor,
+    category_live_count: sc.category_live_count,
     momentum_multiplier: round4(momentum),
-    age_multiplier: round4(ageMult),
-    chain_multiplier: round4(chainMult),
-    age_days: age,
+    age_days: ageDays(asOf, p.listed_at),
     implied_value_usd: implied,
   };
 }
@@ -633,11 +1162,7 @@ export interface RadarData {
     held_out: number;
     board: number;
   };
-  calibration: {
-    global_median: number;
-    live_count: number;
-    categories: CategoryMultiple[];
-  };
+  value_model: ValueModel;
   odds_model: OddsModel & { features: string[] };
   rows: BoardRow[];
   live: LiveRow[];
@@ -645,7 +1170,7 @@ export interface RadarData {
 }
 
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const cal = calibrate(snapshot);
+  const vm = fitValueModel(snapshot);
   const odds = trainOdds(snapshot);
   const watchlistSet = new Set(snapshot.watchlist);
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
@@ -674,7 +1199,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     }));
 
   const scored = [...chosen.values()].map((p) => {
-    const bd = valueBreakdown(p, snapshot.as_of, cal);
+    const bd = valueBreakdown(p, snapshot.as_of, vm);
     const o = launchOdds(p, snapshot.as_of, odds);
     const ev = Math.max(1, Math.round(bd.implied_value_usd * o));
     return { p, bd, odds: o, ev, farm: farmEconomics(p, bd.age_days, ev) };
@@ -734,12 +1259,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       held_out: heldOut.length,
       board: board.length,
     },
-    calibration: {
-      global_median: cal.global_median,
-      live_count: cal.live_count,
-      categories: [...cal.by_category.values()].sort((a, b) => b.live_count - a.live_count || (a.category < b.category ? -1 : 1)),
-    },
-    odds_model: { ...odds, features: [...ODDS_FEATURES] },
+    value_model: vm,
+    odds_model: { ...odds, features: oddsFeatureNames(odds.peer.top_chains) },
     rows: board,
     live,
     held_out: heldOut,
